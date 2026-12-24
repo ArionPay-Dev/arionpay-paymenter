@@ -24,7 +24,7 @@ if (!class_exists(\ArionPay\Client::class, true)) {
  */
 class ArionPay extends Gateway
 {
-    public const VERSION = '1.0.0';
+    public const VERSION = '1.0.1';
 
     public const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'TRY', 'AED', 'INR', 'BRL', 'RUB', 'CNY', 'SGD', 'HKD', 'KRW', 'MXN', 'PLN', 'SEK', 'NOK', 'ZAR'];
 
@@ -143,7 +143,10 @@ class ArionPay extends Gateway
             Log::warning('ArionPay webhook refused: ' . $e->getMessage());
             return response()->json(['error' => 'invalid_signature'], 401);
         }
-        if (\ArionPay\Webhook::isTestEvent($event)) {
+        // "Send test webhook" events (ids evt_test_... and inv_test_...) never touch an invoice. Not the top-level "test" flag:
+        // since ArionPay 2.0.78 real events of test invoices carry it too, and in test mode those still pay the invoice
+        // (in live mode a test invoice is refused below: the mode is read on every webhook).
+        if (str_starts_with((string) $event['id'], 'evt_test_') || str_starts_with((string) ($event['data']['invoice']['id'] ?? ''), 'inv_test_')) {
             return response()->json(['received' => true, 'test_event' => true]);
         }
         if (!in_array($event['type'], \ArionPay\Webhook::EVENT_TYPES, true)) {
@@ -159,6 +162,12 @@ class ArionPay extends Gateway
         $invoice = Invoice::find($invoiceId);
         if (!$invoice) {
             return response()->json(['error' => 'invoice_not_found'], 404);
+        }
+        if (!empty($remote['test']) && !$this->config('test_mode')) {
+            // Anyone can pay a test invoice with pretend money on its checkout page. The gateway is now in live mode:
+            // nothing is paid. Answered as received (not an error ArionPay would retry for 3 days), noted in the log.
+            Log::warning('ArionPay: invoice ' . $remoteId . ' is a TEST invoice (paid with pretend money, no real payment) and this gateway is now in live mode, so Paymenter invoice ' . $invoice->id . ' was NOT paid.');
+            return response()->json(['received' => true, 'ignored' => 'test_invoice_in_live_mode']);
         }
         if ((string) ($remote['orderId'] ?? '') !== (string) $invoice->id || (bool) ($remote['test'] ?? false) !== (bool) $this->config('test_mode')) {
             return response()->json(['error' => 'invoice_mismatch'], 409);
